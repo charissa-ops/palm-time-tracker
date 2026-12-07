@@ -3741,6 +3741,18 @@ function countHolidaysInRange(from, to, holidayList) {
 //    (pay the difference so their day = max(hoursWorked, 8) × rate); whichever is higher.
 //    Flat-rate / monthly staff get no top-up (already on a fixed amount).
 // Returns { pay, days } — `days` is the equivalent # of holiday days for display (can be fractional top-ups).
+// A person's expected full-shift length (hours) for a given date — used for holiday pay.
+// Most staff = 8h. Babylyn's shift varies: weekday 3.5h, weekend 8.5h.
+function fullDayHours(name, dateStr){
+  if(name === 'Babylyn Asmolo'){
+    const d = new Date(dateStr + 'T12:00:00');
+    const isWeekend = d.getDay() === 0 || d.getDay() === 6;
+    return isWeekend ? 8.5 : 3.5;
+  }
+  const cap = DAILY_MAX[name];
+  return (typeof cap === 'number') ? cap : 8;   // falls back to 8
+}
+
 function computeHolidayPay(name, from, to, holidayList, entries, rate) {
   const dayOnly = s => String(s||'').slice(0,10);   // normalize any date/timestamp to YYYY-MM-DD
   const fromD = dayOnly(from), toD = dayOnly(to);
@@ -3761,18 +3773,24 @@ function computeHolidayPay(name, from, to, holidayList, entries, rate) {
   for(const h of holidayList){
     const hd = dayOnly(h.date);
     if(hd < fromD || hd > toD) continue;   // string compare of YYYY-MM-DD is safe
+    const fullHrs = fullDayHours(name, hd);   // this person's expected shift that day (Babylyn varies)
     const worked = hoursByDate[hd] || 0;
     if(!hasEntryOnDate.has(hd)){
-      // Didn't work the holiday at all → standard full holiday day
-      pay += dayBasedPay(name, 1, rate);
-      days += 1;
-    } else if(isHourly && worked > 0 && worked < 8){
-      // Worked a partial shift → top up to a full 8h day (whichever is higher)
-      const topUpHrs = 8 - worked;        // hours needed to reach a full day
+      // Didn't work the holiday at all → standard full holiday day (per their shift length)
+      if(isHourly){
+        pay += fullHrs * rate;
+        days += 1;
+      } else {
+        pay += dayBasedPay(name, 1, rate);   // flat-rate per-day amount
+        days += 1;
+      }
+    } else if(isHourly && worked > 0 && worked < fullHrs){
+      // Worked a partial shift → top up to a full day for THEIR shift length
+      const topUpHrs = fullHrs - worked;
       pay += topUpHrs * rate;
-      days += topUpHrs / 8;               // fractional day, for display
+      days += topUpHrs / fullHrs;            // fractional day, for display
     }
-    // else: full shift (>=8h) or non-hourly worked → no separate holiday pay
+    // else: full shift (>= their shift) or non-hourly worked → no separate holiday pay
   }
   return { pay: Math.round(pay*100)/100, days };
 }
