@@ -3741,16 +3741,21 @@ function countHolidaysInRange(from, to, holidayList) {
 //    (pay the difference so their day = max(hoursWorked, 8) × rate); whichever is higher.
 //    Flat-rate / monthly staff get no top-up (already on a fixed amount).
 // Returns { pay, days } — `days` is the equivalent # of holiday days for display (can be fractional top-ups).
-// A person's expected full-shift length (hours) for a given date — used for holiday pay.
-// Most staff = 8h. Babylyn's shift varies: weekday 3.5h, weekend 8.5h.
-function fullDayHours(name, dateStr){
+// Maximum holiday-pay credit (hours) for a person on a given date.
+// Rule: 8 hours is the MAXIMUM for everyone. Staff who do 9–10h shifts are still capped at 8.
+// The only exception is a shift SHORTER than 8 (e.g. Babylyn's 3.5h weekday) — then use the shift.
+//   → min(8, their shift length).
+function holidayCreditHours(name, dateStr){
+  let shift = 8;
   if(name === 'Babylyn Asmolo'){
     const d = new Date(dateStr + 'T12:00:00');
     const isWeekend = d.getDay() === 0 || d.getDay() === 6;
-    return isWeekend ? 8.5 : 3.5;
+    shift = isWeekend ? 8.5 : 3.5;   // weekday 3.5h, weekend 8.5h (capped to 8 below)
+  } else {
+    const cap = DAILY_MAX[name];
+    if(typeof cap === 'number') shift = cap;   // e.g. Janna 10, Miko 9 — capped to 8 below
   }
-  const cap = DAILY_MAX[name];
-  return (typeof cap === 'number') ? cap : 8;   // falls back to 8
+  return Math.min(8, shift);   // 8-hour maximum; shorter shifts follow their shift
 }
 
 function computeHolidayPay(name, from, to, holidayList, entries, rate) {
@@ -3773,7 +3778,7 @@ function computeHolidayPay(name, from, to, holidayList, entries, rate) {
   for(const h of holidayList){
     const hd = dayOnly(h.date);
     if(hd < fromD || hd > toD) continue;   // string compare of YYYY-MM-DD is safe
-    const fullHrs = fullDayHours(name, hd);   // this person's expected shift that day (Babylyn varies)
+    const fullHrs = holidayCreditHours(name, hd);   // 8h max; shorter for sub-8h shifts (Babylyn weekday)
     const worked = hoursByDate[hd] || 0;
     if(!hasEntryOnDate.has(hd)){
       // Didn't work the holiday at all → standard full holiday day (per their shift length)
