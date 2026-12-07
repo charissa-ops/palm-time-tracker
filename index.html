@@ -2844,13 +2844,14 @@ async function loadPayrollPreview(){
     // Load time entries
     const list=await getEntries({from,to});
     payrollHoursMap={};
+    const entriesByName={};
     for(const e of list){
       const b=calcBillableHours(e);
       if(b.total!==null)payrollHoursMap[e.name]=(payrollHoursMap[e.name]||0)+b.total;
+      (entriesByName[e.name]=entriesByName[e.name]||[]).push(e);
     }
     // Load holidays for this period
     holidaysList = await getHolidays();
-    const holidayDays = countHolidaysInRange(from, to, holidaysList);
 
     // Pre-fetch ALL staff extras in ONE query (instead of one per person) — big Disk IO saving
     const extrasByName = {};
@@ -2892,7 +2893,9 @@ async function loadPayrollPreview(){
       const rate = RATES[name]||0;
       const ptoDays = ptoByName[name] || 0;
       const ptoPay = dayBasedPay(name, ptoDays, rate);
-      const holidayPay = dayBasedPay(name, holidayDays, rate);
+      const _hol = computeHolidayPay(name, from, to, holidaysList, entriesByName[name], rate);
+      const holidayDays = _hol.days;
+      const holidayPay = _hol.pay;
       const dbExtrasTotal = extrasByName[name] || 0;
       // Recurring per-cutoff fee (e.g. Bank Processing Fee) — applies every period
       const recurFee = (RECURRING_FEES[name] && RECURRING_FEES[name].amount) || 0;
@@ -3730,6 +3733,58 @@ function countHolidaysInRange(from, to, holidayList) {
   }).length;
 }
 
+// Holiday pay for a person over a period, holiday-by-holiday.
+// Rules:
+//  • Didn't work the holiday  → normal holiday pay (dayBasedPay for 1 day).
+//  • Worked a FULL shift (>=8h)→ no holiday pay (already paid for the hours).
+//  • Worked a PARTIAL shift    → HOURLY staff get topped up to a full 8h day
+//    (pay the difference so their day = max(hoursWorked, 8) × rate); whichever is higher.
+//    Flat-rate / monthly staff get no top-up (already on a fixed amount).
+// Returns { pay, days } — `days` is the equivalent # of holiday days for display (can be fractional top-ups).
+function computeHolidayPay(name, from, to, holidayList, entries, rate) {
+  const f = new Date(from + 'T00:00:00');
+  const t = new Date(to + 'T23:59:59');
+  // Sum billable hours worked per date (EST)
+  const hoursByDate = {};
+  for(const e of (entries||[])){
+    const b = calcBillableHours(e);
+    if(b.total!==null){
+      const d = toESTDateStr(e.clock_in);
+      hoursByDate[d] = (hoursByDate[d]||0) + b.total;
+    }
+  }
+  const isHourly = (FLAT_RATE[name] === undefined); // flat-rate/monthly handled by dayBasedPay only
+  let pay = 0, days = 0;
+  for(const h of holidayList){
+    const d = new Date(h.date + 'T12:00:00');
+    if(d < f || d > t) continue;
+    const worked = hoursByDate[h.date] || 0;
+    if(worked <= 0){
+      // Not worked → standard full holiday day
+      pay += dayBasedPay(name, 1, rate);
+      days += 1;
+    } else if(isHourly && worked < 8){
+      // Worked a partial shift → top up to a full 8h day (whichever is higher)
+      const topUpHrs = 8 - worked;        // hours needed to reach a full day
+      pay += topUpHrs * rate;
+      days += topUpHrs / 8;               // fractional day, for display
+    }
+    // else: full shift (>=8h) or non-hourly worked → no separate holiday pay
+  }
+  return { pay: Math.round(pay*100)/100, days };
+}
+
+// Nicely format the holiday "days" label (whole number, or 1 decimal if fractional top-up).
+function holidayDaysLabel(days){
+  const r = Math.round(days*10)/10;
+  const txt = Number.isInteger(r) ? String(r) : r.toFixed(1);
+  return `${txt} day${r===1?'':'s'}`;
+}
+// Holiday hours to show in the Hours column (exact hours being paid).
+function holidayHoursShown(holidayPay, rate, days){
+  return rate>0 ? (holidayPay/rate) : (days*8);
+}
+
 // ── Count approved PTO days in range for a person ──
 // Pay for PTO/holiday days: flat-rate staff paid per-day (flat/20), hourly at 8h*rate.
 // Monthly flat payers get their full flat amount already, so no add-on.
@@ -4183,10 +4238,11 @@ async function downloadPayslip(labelOverride, fromOverride, toOverride, checkDat
     const ptoDays = await getPTODaysInRange(currentUser,from,to);
     const ptoPay = dayBasedPay(currentUser, ptoDays, rate);
 
-    // Holidays
+    // Holidays — unworked = full day; partial worked (hourly) tops up to a full day
     const holidays = await getHolidays();
-    const holidayCount = countHolidaysInRange(from,to,holidays);
-    const holidayPay = holidayCount*8*rate;
+    const _hol = computeHolidayPay(currentUser, from, to, holidays, entries, rate);
+    const holidayCount = _hol.days;
+    const holidayPay = _hol.pay;
 
     const isPerEst = PER_ESTIMATE.has(currentUser);
     const estRate = ESTIMATE_RATES[currentUser]||0;
@@ -4260,7 +4316,7 @@ async function downloadPayslip(labelOverride, fromOverride, toOverride, checkDat
           ? `<tr><td>Estimate Pay</td><td class="r">${estCount||0}</td><td class="r">${estRate.toFixed(2)}</td><td class="r">$${basePay.toFixed(2)}</td></tr>`
           : `<tr><td>Regular Pay</td><td class="r">${totalHours.toFixed(2)}</td><td class="r">${rate.toFixed(2)}</td><td class="r">$${basePay.toFixed(2)}</td></tr>`}
         ${ptoPay>0?`<tr><td>PTO Pay <span style="color:#8a95a3;font-size:11px;">(${ptoDays} day${ptoDays>1?'s':''})</span></td><td class="r">${(ptoDays*8).toFixed(2)}</td><td class="r">${rate.toFixed(2)}</td><td class="r">$${ptoPay.toFixed(2)}</td></tr>`:'<tr><td style="color:#475467;">PTO Pay</td><td class="dim">—</td><td class="dim">—</td><td class="dim">-</td></tr>'}
-        ${holidayPay>0?`<tr><td>Holiday Pay <span style="color:#8a95a3;font-size:11px;">(${holidayCount} day${holidayCount>1?'s':''})</span></td><td class="r">${(holidayCount*8).toFixed(2)}</td><td class="r">${rate.toFixed(2)}</td><td class="r">$${holidayPay.toFixed(2)}</td></tr>`:'<tr><td style="color:#475467;">Holiday Pay</td><td class="dim">—</td><td class="dim">—</td><td class="dim">-</td></tr>'}
+        ${holidayPay>0?`<tr><td>Holiday Pay <span style="color:#8a95a3;font-size:11px;">(${holidayDaysLabel(holidayCount)})</span></td><td class="r">${holidayHoursShown(holidayPay,rate,holidayCount).toFixed(2)}</td><td class="r">${rate.toFixed(2)}</td><td class="r">$${holidayPay.toFixed(2)}</td></tr>`:'<tr><td style="color:#475467;">Holiday Pay</td><td class="dim">—</td><td class="dim">—</td><td class="dim">-</td></tr>'}
         ${extrasRows.map(ex=>`<tr><td>${ex.label}</td><td class="dim">—</td><td class="dim">—</td><td class="r">$${parseFloat(ex.amount).toFixed(2)}</td></tr>`).join('')}
         <tr class="gross-row"><td colspan="3">Gross Pay</td><td class="r">$${totalPay2.toFixed(2)}</td></tr>
       </tbody>
@@ -4371,7 +4427,7 @@ function buildPayslipHTML(name, label, checkFmt, rate, group, totalHours, basePa
         ? `<tr><td>Estimate Pay</td><td class="r">${estCount||0}</td><td class="r">${estRate.toFixed(2)}</td><td class="r">$${basePay.toFixed(2)}</td></tr>`
         : `<tr><td>Regular Pay</td><td class="r">${totalHours.toFixed(2)}</td><td class="r">${rate.toFixed(2)}</td><td class="r">$${basePay.toFixed(2)}</td></tr>`}
       ${ptoPay>0?`<tr><td>PTO Pay (${ptoDays} day${ptoDays>1?'s':''})</td><td class="r">${(ptoDays*8).toFixed(2)}</td><td class="r">${rate.toFixed(2)}</td><td class="r">$${ptoPay.toFixed(2)}</td></tr>`:'<tr><td style="color:#475467;">PTO Pay</td><td class="dim">—</td><td class="dim">—</td><td class="dim">-</td></tr>'}
-      ${holidayPay>0?`<tr><td>Holiday Pay (${holidayCount} day${holidayCount>1?'s':''})</td><td class="r">${(holidayCount*8).toFixed(2)}</td><td class="r">${rate.toFixed(2)}</td><td class="r">$${holidayPay.toFixed(2)}</td></tr>`:'<tr><td style="color:#475467;">Holiday Pay</td><td class="dim">—</td><td class="dim">—</td><td class="dim">-</td></tr>'}
+      ${holidayPay>0?`<tr><td>Holiday Pay (${holidayDaysLabel(holidayCount)})</td><td class="r">${holidayHoursShown(holidayPay,rate,holidayCount).toFixed(2)}</td><td class="r">${rate.toFixed(2)}</td><td class="r">$${holidayPay.toFixed(2)}</td></tr>`:'<tr><td style="color:#475467;">Holiday Pay</td><td class="dim">—</td><td class="dim">—</td><td class="dim">-</td></tr>'}
       ${extrasHTMLRows}
       <tr class="gross-row"><td colspan="3">Gross Pay</td><td class="r">$${totalPay.toFixed(2)}</td></tr>
     </tbody>
@@ -4516,7 +4572,6 @@ async function doSendPayslips(selected, label, from, to, checkDate) {
   try {
     const allEntries = await getEntries({from, to});
     const holidays = await getHolidays();
-    const holidayCount = countHolidaysInRange(from, to, holidays);
     const checkFmt = checkDate ? new Date(checkDate+'T12:00:00').toLocaleDateString('en-US',{month:'long',day:'numeric',year:'numeric'}) : '';
     const ppDays = (from && to) ? Math.round((new Date(to+'T12:00:00') - new Date(from+'T12:00:00')) / 86400000) + 1 : 14;
 
@@ -4532,10 +4587,12 @@ async function doSendPayslips(selected, label, from, to, checkDate) {
       let totalHours = 0;
       for(const e of userEntries){const b=calcBillableHours(e);if(b.total!==null)totalHours+=b.total;}
 
-      // PTO & holiday
+      // PTO & holiday — exclude holidays this person actually worked
       const ptoDays = await getPTODaysInRange(name, from, to);
       const ptoPay = dayBasedPay(name, ptoDays, rate);
-      const holidayPay = dayBasedPay(name, holidayCount, rate);
+      const _hol = computeHolidayPay(name, from, to, holidays, userEntries, rate);
+      const holidayCount = _hol.days;
+      const holidayPay = _hol.pay;
       // Base pay: per-estimate, flat rate, or hours-based
       let basePay;
       let estCount = 0;
@@ -4578,7 +4635,7 @@ async function doSendPayslips(selected, label, from, to, checkDate) {
       const firstName = name.split(' ')[0];
       const ptoLine = ptoPay>0?`• PTO Pay (${ptoDays} day${ptoDays>1?'s':''}): $${ptoPay.toFixed(2)}
 `:'';
-      const holLine = holidayPay>0?`• Holiday Pay (${holidayCount} day${holidayCount>1?'s':''}): $${holidayPay.toFixed(2)}
+      const holLine = holidayPay>0?`• Holiday Pay (${holidayDaysLabel(holidayCount)}): $${holidayPay.toFixed(2)}
 `:'';
       const extrasLines = extrasRows.map(ex=>`• ${ex.label}: $${parseFloat(ex.amount).toFixed(2)}
 `).join('');
@@ -5385,10 +5442,11 @@ async function sendIndividualPayslip() {
     for(const e of entries){const b=calcBillableHours(e);if(b.total!==null)totalHours+=b.total;}
 
     const holidays = await getHolidays();
-    const holidayCount = countHolidaysInRange(from, to, holidays);
+    const _hol = computeHolidayPay(profileName, from, to, holidays, entries, rate);
+    const holidayCount = _hol.days;
+    const holidayPay = _hol.pay;
     const ptoDays = await getPTODaysInRange(profileName, from, to);
     const ptoPay = dayBasedPay(profileName, ptoDays, rate);
-    const holidayPay = dayBasedPay(profileName, holidayCount, rate);
     const basePay = Math.round(totalHours*rate*100)/100;
 
     let extrasRows = [], extrasTotal = 0;
@@ -5402,7 +5460,7 @@ async function sendIndividualPayslip() {
     const firstName = profileName.split(' ')[0];
     const ptoLine = ptoPay>0?`• PTO Pay (${ptoDays} day${ptoDays>1?'s':''}): $${ptoPay.toFixed(2)}
 `:'';
-    const holLine = holidayPay>0?`• Holiday Pay (${holidayCount} day${holidayCount>1?'s':''}): $${holidayPay.toFixed(2)}
+    const holLine = holidayPay>0?`• Holiday Pay (${holidayDaysLabel(holidayCount)}): $${holidayPay.toFixed(2)}
 `:'';
     const extrasLines = extrasRows.map(ex=>`• ${ex.label}: $${parseFloat(ex.amount).toFixed(2)}
 `).join('');
